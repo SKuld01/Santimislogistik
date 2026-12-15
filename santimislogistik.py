@@ -1,169 +1,120 @@
 """
-Santimislogistik
-Töö autorid: Sten Kuld, Meelika Kaarna
+Santimislogistik.
+Autorid: Sten Kuld ja Meelika Kaarna.
 
 Programmi käivitamiseks on vaja järgnevaid teeke: geopy, requests, (itertools, time peaksid püütoniga kaasas olema)
 Alfa versioonis piisab programmi käivitamisest ning shellis andmete sisestamisest. Vaja läheb internetiühendust.
 Programmi töö võib natuke aega võtta päringute ning arvutuste tegemiseks.
 """
 
-
 import itertools
 import time
-from geopy.geocoders import Nominatim
+from urllib.parse import urlencode
+
 import requests
+from geopy.geocoders import Nominatim
+from geopy.exc import GeopyError
+
+geolokaator = Nominatim(user_agent="santimislogistik-oppeprojekt")
 
 
-geolokaator = Nominatim(user_agent="santimislogistik") #Nominatin teenusele päringute tegemiseks
+class MarsruudiViga(Exception):
+    """Kasutajale arusaadavalt kuvatav marsruudi arvutamise viga."""
 
 
-def koordinaatide_leidja(aadressid): #Muudab kasutaja poolt sisestatud aadressid koordinaatideks ning lisab need listi.
-
+def koordinaatide_leidja(aadressid, olek=None):
+    """Leiab kõigi aadresside koordinaadid; vigaseid aadresse ei jäeta vahele."""
     koordinaadid = []
-    for aadress in aadressid:
-        asukoht = geolokaator.geocode(aadress)
-        if asukoht:
-            koordinaadid.append((aadress, asukoht.longitude, asukoht.latitude))
-        else:
-            print(f"Aadressi {aadress} ei leitud!")
-        time.sleep(1.5) #Viivitus, et Nominatim ei blokeeriks IP-d (Nominatim limiteerib 1 päring sekundis)
+    for i, aadress in enumerate(aadressid):
+        if olek:
+            olek(f"Kontrollin aadressi {i + 1}/{len(aadressid)}: {aadress}")
+        try:
+            asukoht = geolokaator.geocode(aadress, timeout=15)
+        except (GeopyError, requests.RequestException, OSError) as viga:
+            raise MarsruudiViga(f"Aadressiteenusega ühendamine ebaõnnestus: {viga}") from viga
+        if asukoht is None:
+            raise MarsruudiViga(f"Aadressi ei leitud: {aadress}\nKontrolli kirjapilti ja linna.")
+        koordinaadid.append((aadress, asukoht.longitude, asukoht.latitude))
+        # Avalik Nominatim lubab maksimaalselt ühe päringu sekundis, seega vajalik viivitus.
+        if i < len(aadressid) - 1:
+            time.sleep(1.1)
     return koordinaadid
 
 
-def asukohtade_vahemaad(koordinaadid): #OSRM kaarditeenuselt asukohtade vahemaa pärimine. Tagastab vahemaa iga punkti vahel
-    koordinaadid_tekst = ""
-    for i in koordinaadid:
-        longitude = i[1]
-        latitude = i[2]
-        koordinaadid_tekst = koordinaadid_tekst + str(longitude) + "," + str(latitude) + ";"
-    koordinaadid_tekst = koordinaadid_tekst[:-1]
-    url = f"http://router.project-osrm.org/table/v1/driving/{koordinaadid_tekst}?sources=all&destinations=all&annotations=distance"
+def asukohtade_vahemaad(koordinaadid):
+    """Küsib OSRM-ilt sõiduteede vahemaade maatriksi meetrites."""
+    punktid = ";".join(f"{p[1]},{p[2]}" for p in koordinaadid)
+    url = f"https://router.project-osrm.org/table/v1/driving/{punktid}"
+    try:
+        vastus = requests.get(url, params={"annotations": "distance"}, timeout=30)
+        vastus.raise_for_status()
+        andmed = vastus.json()
+    except (requests.RequestException, ValueError) as viga:
+        raise MarsruudiViga(f"OSRM-i teenusega tekkis probleem: {viga}") from viga
+    if andmed.get("code") != "Ok" or not andmed.get("distances"):
+        raise MarsruudiViga("OSRM ei tagastanud korrektseid vahemaid.")
+    vahemaad = andmed["distances"]
+    n = len(koordinaadid)
+    if len(vahemaad) != n or any(len(rida) != n for rida in vahemaad):
+        raise MarsruudiViga("Vahemaade maatriksi suurus ei vasta aadresside arvule.")
+    if any(vahemaa is None for rida in vahemaad for vahemaa in rida):
+        raise MarsruudiViga("Mõne aadressipaari vahel puudub autoga läbitav teekond.")
+    return vahemaad
 
-    osrm_vastus = requests.get(url)
 
-    if osrm_vastus.status_code == 200: #Kontrollib, kas OSRM HTTP vastab korrektselt
-        osrm_andmed = osrm_vastus.json()
-        if "distances" in osrm_andmed:
-            return osrm_andmed["distances"]
-    raise Exception("OSRM lehelt ei saanud vastust.")
-
-
-def marsruudi_arvutaja(koordinaadid, vahemaad): #Leiab itertools mooduli permutatsioonide abil lühima marsruudi, katsetades kõik läbi. Tagastab õige aadresside järjestuse ning vahemaa.
+def marsruudi_arvutaja(koordinaadid, vahemaad):
+    """Leiab lühima ringmarsruudi: algus ja lõpp on esimene aadress."""
     if len(koordinaadid) < 2:
         return koordinaadid, 0
-
-    leitavad_aadressid = [] #Jätab välja startpunkti arvutusteks
-    for i in range(1, len(koordinaadid)):
-        leitavad_aadressid.append(i)
-
-    parim_marsruut = []
-    vähim_vahemaa = float("inf") #Parim moodus, mis ma leidsin, et esialgne väärtus oleks võimalikult "suur"
-
-    for permutatsioon in itertools.permutations(leitavad_aadressid): #Võtab läbi iga asukoha järjestuse varjandid
-        marsruut = [0]
-        for asukoha_indeks in permutatsioon: #Loob uue ajutise järjendi, võttes algus- ja lõpp-punktiks esimese sisestatud aadressi
-            marsruut.append(asukoha_indeks)
-        marsruut.append(0)
-
-        hetke_vahemaa = 0
-        for i in range(len(marsruut) - 1): #Kasutades OSRM-lt saadud vahemaade maatriksi leiab antud marsruudi vahemaad. range(len() - 1) teeb kindlaks, et lõpp-punktile ei hakata veel omakorda paarilist otsima, mis viskaks veateate.
-            kust = marsruut[i]
-            kuhu = marsruut[i + 1]
-            hetke_vahemaa = hetke_vahemaa + vahemaad[kust][kuhu]
-
-        if hetke_vahemaa < vähim_vahemaa:
-            vähim_vahemaa = hetke_vahemaa
+    parim_marsruut = None
+    vähim_vahemaa = float("inf")
+    for permutatsioon in itertools.permutations(range(1, len(koordinaadid))):
+        marsruut = (0,) + permutatsioon + (0,)
+        pikkus = sum(vahemaad[marsruut[i]][marsruut[i + 1]]
+                     for i in range(len(marsruut) - 1))
+        if pikkus < vähim_vahemaa:
+            vähim_vahemaa = pikkus
             parim_marsruut = marsruut
-
-    parimad_koordinaadid = []
-    for i in parim_marsruut:
-        parimad_koordinaadid.append(koordinaadid[i])
-
-    return parimad_koordinaadid, vähim_vahemaa
+    return [koordinaadid[i] for i in parim_marsruut], vähim_vahemaa
 
 
-def google_maps_link(parimad_koordinaadid): #Võtab parima marsruudi koordinaadid ning annab google maps marsruudi
-    koordinaadid = []
-    for i in parimad_koordinaadid:
-        longitude = i[1]
-        latitude = i[2]
-        koordinaadid.append(f"{latitude},{longitude}")
-
-    teekond = "/".join(koordinaadid)
-    return f"https://www.google.com/maps/dir/{teekond}"
+def google_maps_link(parimad_koordinaadid):
+    """Koostab Google Mapsi suunalingi marsruudi järjekorras."""
+    punktid = [f"{p[2]},{p[1]}" for p in parimad_koordinaadid]
+    return "https://www.google.com/maps/dir/" + "/".join(punktid)
 
 
-def main(): #Programmi põhiosa (kasutaja sisestused, programmi vastused jms).
-    
-    kodu_aadress = input("Sisesta aadress, kust santimist alustad ja lõpetad kujul tänav, majanumber, linn (nt Riia 2, Tartu): ")
-    kodu = geolokaator.geocode(kodu_aadress)
-    if not kodu:
-        print("Sisestatud aadressi ei leitud.")
-        return
-        
-        
-    aadressid = []
-    
-    
-    print("Maksimaalne aadresside arv on 8!")
-    while True:
-        aadress_sisend = input("Sisesta aadress kujul tänav, majanumber, linn (nt Riia 1, Tartu), lõpetamiseks kirjuta 'lõpp': ")
+def vorminda_vahemaa(meetrid):
+    """Kuvab lühikese vahemaa meetrites ja pikema kilomeetrites."""
+    if meetrid >= 1000:
+        return f"{meetrid / 1000:.1f} km"
+    return f"{round(meetrid / 50) * 50:.0f} m"
 
-        if aadress_sisend.lower() == "lõpp": #lower teeb kasutaja sisestatud sõna väiketähtedega sõnaks
-            print("Leian marsruudi...")
-            break
-        
-        aadressid.append(aadress_sisend)
 
-        if len(aadressid) == 8:
-            print("Leian marsruudi...")
-            break
-    
-    if len(aadressid) == 0:
-        print("Ühtegi külastatavat aadressi ei sisestatud.")
-        return
-
-    aadressid.insert(0, kodu_aadress) #lisab koduaadressi listi algusesse
-    
-
-    koordinaadid = koordinaatide_leidja(aadressid)
+def arvuta(kodu_aadress, kylastused, olek=None):
+    """Kogu arvutus ühes funktsioonis, mida kasutajaliides saab kutsuda."""
+    kodu_aadress = kodu_aadress.strip()
+    kylastused = [a.strip() for a in kylastused]
+    if not kodu_aadress:
+        raise MarsruudiViga("Sisesta alustamise ja lõpetamise aadress.")
+    if not 1 <= len(kylastused) <= 8:
+        raise MarsruudiViga("Lisa 1 kuni 8 külastatavat aadressi.")
+    if any(not a for a in kylastused):
+        raise MarsruudiViga("Aadress ei tohi olla tühi.")
+    if len({a.casefold() for a in [kodu_aadress] + kylastused}) != len(kylastused) + 1:
+        raise MarsruudiViga("Sama aadress on sisestatud mitu korda.")
+    koordinaadid = koordinaatide_leidja([kodu_aadress] + kylastused, olek)
+    if olek:
+        olek("Küsin sõiduteede vahemaid...")
     vahemaad = asukohtade_vahemaad(koordinaadid)
-
-    parimad_koordinaadid, vähim_vahemaa = marsruudi_arvutaja(koordinaadid,vahemaad)
-
-    print("\nParim marsruut ligikaudsete vahemaadega:")
-    print("-" * 40) #kriipsude rida vahele
-
-    for i in range(len(parimad_koordinaadid)):
-
-        print(f"{i + 1}. {parimad_koordinaadid[i][0]}") #prindib aadressi
+    if olek:
+        olek("Otsin lühimat marsruuti...")
+    parimad, pikkus = marsruudi_arvutaja(koordinaadid, vahemaad)
+    jarjestus = [koordinaadid.index(p) for p in parimad]
+    loigud = [vahemaad[jarjestus[i]][jarjestus[i + 1]]
+              for i in range(len(jarjestus) - 1)]
+    return parimad, loigud, pikkus, google_maps_link(parimad)
 
 
-        if i < len(parimad_koordinaadid) - 1: #kontrollib, kas tegu on viimase punktiga
-
-            indeks1 = koordinaadid.index(parimad_koordinaadid[i])
-            indeks2 = koordinaadid.index(parimad_koordinaadid[i + 1])
-
-            vahemaa = round(vahemaad[indeks1][indeks2])
-
-            if vahemaa > 1000:
-                vahemaa /= 1000
-                vahemaa = round(vahemaa, 1)
-                print(f"   ↓ {vahemaa} km")
-            else:
-                vahemaa = int(round(vahemaa / 50) * 50)
-                print(f"   ↓ {vahemaa} m") #prindib järgmise punktini mineku vahemaa
-
-    print("-" * 40)
-    if vähim_vahemaa > 1000:
-        vähim_vahemaa /= 1000
-        print(f"Kogu marsruudi pikkus: {round(vähim_vahemaa)} km")
-    else:
-        print(f"Kogu marsruudi pikkus: {round(vähim_vahemaa)} m")
-
-    print(f"Marsruut Google Mapsis: {google_maps_link(parimad_koordinaadid)}")
-    
 if __name__ == "__main__":
-    main()
-    
-    
+    print("Käivita graafiline kasutajaliides failist kasutajaliides.py.")
