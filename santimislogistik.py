@@ -3,19 +3,18 @@ Santimislogistik.
 Autorid: Sten Kuld ja Meelika Kaarna.
 
 Programmi käivitamiseks on vaja järgnevaid teeke: geopy, requests, (itertools, time peaksid püütoniga kaasas olema)
-Alfa versioonis piisab programmi käivitamisest ning shellis andmete sisestamisest. Vaja läheb internetiühendust.
+Programmi käivitamiseks tuleb käivitada kasutajaliides.py. Vaja läheb internetiühendust.
 Programmi töö võib natuke aega võtta päringute ning arvutuste tegemiseks.
 """
 
 import itertools
 import time
-from urllib.parse import urlencode
 
 import requests
 from geopy.geocoders import Nominatim
 from geopy.exc import GeopyError
 
-geolokaator = Nominatim(user_agent="santimislogistik-oppeprojekt")
+geolokaator = Nominatim(user_agent="santimislogistik")
 
 
 class MarsruudiViga(Exception):
@@ -45,7 +44,7 @@ def asukohtade_vahemaad(koordinaadid):
     """Küsib OSRM-ilt sõiduteede vahemaade maatriksi meetrites."""
     punktid = ";".join(f"{p[1]},{p[2]}" for p in koordinaadid)
     url = f"https://router.project-osrm.org/table/v1/driving/{punktid}"
-    try:
+    try: #Kontroll, kas OSRM saadab õiged andmed või kas üldse vastab
         vastus = requests.get(url, params={"annotations": "distance"}, timeout=30)
         vastus.raise_for_status()
         andmed = vastus.json()
@@ -55,7 +54,7 @@ def asukohtade_vahemaad(koordinaadid):
         raise MarsruudiViga("OSRM ei tagastanud korrektseid vahemaid.")
     vahemaad = andmed["distances"]
     n = len(koordinaadid)
-    if len(vahemaad) != n or any(len(rida) != n for rida in vahemaad):
+    if len(vahemaad) != n or any(len(rida) != n for rida in vahemaad): #Kontroll, kas kõik aadressid said koordinaadid ning kas omavahel läbitavalt ühenduses
         raise MarsruudiViga("Vahemaade maatriksi suurus ei vasta aadresside arvule.")
     if any(vahemaa is None for rida in vahemaad for vahemaa in rida):
         raise MarsruudiViga("Mõne aadressipaari vahel puudub autoga läbitav teekond.")
@@ -70,8 +69,11 @@ def marsruudi_arvutaja(koordinaadid, vahemaad):
     vähim_vahemaa = float("inf")
     for permutatsioon in itertools.permutations(range(1, len(koordinaadid))):
         marsruut = (0,) + permutatsioon + (0,)
-        pikkus = sum(vahemaad[marsruut[i]][marsruut[i + 1]]
-                     for i in range(len(marsruut) - 1))
+        pikkus = 0
+        for i in range(len(marsruut) - 1):
+            algus = marsruut[i]
+            lopp = marsruut[i + 1]
+            pikkus += vahemaad[algus][lopp]
         if pikkus < vähim_vahemaa:
             vähim_vahemaa = pikkus
             parim_marsruut = marsruut

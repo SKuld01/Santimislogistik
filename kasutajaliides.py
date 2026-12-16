@@ -176,7 +176,7 @@ class SantimislogistikuAken:
         self.kodu_pealkiri = self.canvas.create_text(
             0,
             0,
-            text="Algus- ja lõpp-aadress (kujul tänav majanr, linn)",
+            text="Algus- ja lõpp-aadress (kujul tänav maja nr, linn)",
             font=("Arial", 12, "bold"),
             fill=TEKST,
             anchor="nw"
