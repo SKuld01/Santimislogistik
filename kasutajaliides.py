@@ -1,6 +1,9 @@
 """
 Santimislogistiku tkinteri kasutajaliides.
 Autorid: Sten Kuld ja Meelika Kaarna.
+
+Programmi käivitamiseks on vaja järgnevaid teeke: geopy, requests
+Programmi käivitamiseks tuleb käivitada kasutajaliides.py. Vaja läheb internetiühendust.
 """
 
 from pathlib import Path
